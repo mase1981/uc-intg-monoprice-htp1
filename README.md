@@ -34,11 +34,11 @@ You need an internet connection from the Remote or Docker host to use the hosted
 
 **Loading and clearing BEQ filters**
 
-- Selecting a BEQ loads it into the HTP-1's PEQ, with placement handled automatically based on your HTP-1 configuration.
+- Selecting a BEQ loads it into the HTP-1's PEQ on the LFE channel. BEQ loading requires **PEQ Location** to be set to **Pre-Dirac**. The catalogue is unavailable when PEQ Location is set to Post-Dirac or the integration cannot confirm the Pre-Dirac setting.
 - Loading another BEQ replaces the previously loaded BEQ filters. Other PEQ bands are left alone.
 - The integration turns PEQ on when it loads a BEQ.
 - Clearing BEQ resets the bands marked as BEQ to neutral settings. It does not clear unrelated PEQ bands or turn PEQ off.
-- A BEQ can contain up to 16 filters. The HTP-1 must have enough available PEQ bands on every channel the filter needs. If there is not enough room, the new filter is not loaded and the existing BEQ is left in place.
+- A BEQ can contain up to 16 filters. The HTP-1 must have enough available PEQ bands on the LFE channel. If there is not enough room, the new filter is not loaded and the existing BEQ is left in place.
 - Catalogue values are prepared for the HTP-1's supported PEQ ranges. The supported ranges are 10–20,000 Hz, -99 to +20 dB, and Q 0.1–10.
 
 ### Remote entity
@@ -85,15 +85,32 @@ The integration provides live status for:
 
 **Dirac Slot status**
 
-The **Dirac Slot** sensor reports the receiver's confirmed Dirac state and also makes an in-progress calibration change visible:
+The **Dirac Slot** sensor reports the HTP-1's confirmed Dirac calibration state and indicates when a calibration change is in progress.
 
 - **Calibration name** – the active, confirmed Dirac calibration.
 - **Dirac Bypass** – Dirac is bypassed.
 - **Dirac Off** – Dirac is off.
-- **Loading <target>** – the HTP-1 has accepted a calibration change and is applying the requested slot. If the target name is not available, the sensor displays **Loading calibration**.
-- **Not applied: <reason>** – the requested change was refused or could not be completed.
+- **Loading <target>** – the HTP-1 has accepted a calibration change and is applying the requested slot. If the target name isn't available, the sensor displays **Loading calibration**.
+- **Not applied: <reason>** – the requested calibration change was refused, failed, or could not be confirmed.
 
-The HTP-1 can report the requested slot index before its DSP has finished applying that calibration. During this interval, the sensor displays **Loading <target>** rather than presenting the requested slot as already active. After the change completes, the integration reads the receiver's state and displays the confirmed result. If the change fails, the sensor displays **Not applied: <reason>**—it does not continue to show the previous calibration name. The integration retains the last confirmed calibration internally, so the failed target is not treated as active. Common reasons include **standby**, **busy**, and **timeout**; other failures display the available error text.
+A calibration request is not considered successful just because the HTP-1 acknowledges it. The integration waits for the change to complete and verifies the resulting calibration state before reporting it as active.
+
+If a change fails or cannot be confirmed, the sensor displays the failure reason rather than presenting the requested calibration as active. The last confirmed calibration is retained internally, but the receiver's actual state may be uncertain if communication was interrupted.
+
+Common failure reasons include **standby**, **busy**, and **timeout**. Other receiver errors may also be displayed.
+
+### Number entities
+
+The integration provides Number entities for adjusting these live HTP-1 settings:
+
+| Number control | Range | Step |
+|---|---:|---:|
+| Seat Shaker Trim | -24 to +6 dB | 1 dB |
+| Seat Shaker LFE Gain | 0 to +12 dB | 0.5 dB |
+| Center Channel Trim | -12 to +12 dB | 0.25 dB |
+| Main LFE Channel Trim | -12 to +12 dB | 0.25 dB |
+
+These controls reflect the receiver's current values and stay synchronized when settings are changed on the HTP-1. Adjustments change the current settings; they do not modify saved presets. Seat Shaker adjustments are accepted only when the integration confirms that a supported Seat Shaker output is active.
 
 ## Requirements and network access
 
@@ -168,7 +185,7 @@ The Docker host must be able to reach the HTP-1 and access the internet for the 
 5. Enter a device name, the HTP-1's IP address, and its HTTP / WebSocket port. The port defaults to **80**; change it if your HTP-1 is configured to use a different port.
 6. The integration checks the connection using the supplied address and port before saving the configuration. If the check fails, confirm the address, port, network access, and that the HTP-1 is powered on, then try again.
 
-After setup, the integration creates a media player, a Remote entity, select entities, and sensor entities for the receiver.
+After setup, the integration creates a media player, a Remote entity, select entities, sensor entities, and Number entities for the receiver.
 
 ## Using the integration
 
@@ -191,13 +208,13 @@ Use the Remote entity's built-in pages or its available commands in Remote activ
 
 ### During a Dirac calibration change
 
-A Dirac change is acknowledged once the HTP-1 accepts it; the integration then monitors the receiver until the change completes. While the receiver is applying the calibration:
+The HTP-1 temporarily restricts other control operations while it applies a Dirac calibration.
 
-- Volume up/down and absolute volume requests are held and consolidated rather than sent individually. After successful completion and state confirmation, at most one volume adjustment is sent, using the receiver's calibration limits and the normal 5 dB maximum-change protection.
-- Other state-changing commands—including power, mute, input, surround mode, BEQ, Seat Shaker, menu, and IR commands—are temporarily rejected. Retry them after the Dirac change completes.
-- If the receiver refuses the change, times out, or disconnects, the held volume requests are discarded. The last confirmed calibration remains displayed.
+- Volume adjustments are held and consolidated while the calibration is applying. After successful completion, the integration applies the resulting volume request if it can do so safely.
+- Other state-changing commands, including power, mute, input, surround mode, BEQ, Seat Shaker, menu, and IR commands, are temporarily unavailable. Retry them after the calibration change completes.
+- If the calibration change fails, times out, or the connection is lost, pending volume adjustments are discarded rather than applied using potentially outdated calibration values.
 
-This avoids competing writes while the HTP-1's DSP is busy and prevents a burst of queued volume presses from becoming a sudden volume jump.
+Check the **Dirac Slot** sensor for the final status before assuming a requested calibration is active.
 
 ## ❤️ Support Development ❤️
 If you find this integration useful, consider supporting development:

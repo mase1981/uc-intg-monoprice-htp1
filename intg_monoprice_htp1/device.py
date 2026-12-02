@@ -11,7 +11,6 @@ import json
 import logging
 import math
 from enum import Enum
-import re
 import time
 from typing import Any
 
@@ -20,16 +19,24 @@ import websockets
 
 from ucapi_framework import WebSocketDevice, DeviceEvents
 from intg_monoprice_htp1.config import HTP1Config
-from intg_monoprice_htp1.displayvalues import sound_mode_display_values, sound_mode_native_values
+from intg_monoprice_htp1.displayvalues import sound_mode_native_values
+from intg_monoprice_htp1.number_specs import NUMBER_CONTROL_SPECS, VALID_SEAT_SHAKER_OUTPUTS
+from intg_monoprice_htp1.json_patch import apply_json_patch
+from intg_monoprice_htp1.state_parser import parse_state
+from intg_monoprice_htp1.transactions import HTP1TransactionCoordinator
+from intg_monoprice_htp1.beq import (
+    BEQ_CHANNELS,
+    BEQ_SLOT_START,
+    build_clear_beq_ops,
+    build_load_beq_ops,
+    find_empty_peq_slot,
+    get_peq_path,
+)
 
 _LOG = logging.getLogger(__name__)
 
-FILTER_TYPE_MAP = {"PeakingEQ": 0, "LowShelf": 1, "HighShelf": 2}
-BEQ_SLOT_START = 0
-BEQ_SLOT_END = 15
 KEEPALIVE_INTERVAL = 20
 KEEPALIVE_TIMEOUT = 10
-PROBE_TIMEOUT = 5.0
 STATE_REFRESH_TIMEOUT = 5.0
 VOLUME_STATE_MAX_AGE = 0.5
 VOLUME_STATE_PATHS = ("/volume", "/cal/vpl", "/cal/vph", "/cal/zeroPoint")
@@ -66,18 +73,9 @@ _DIRAC_LIFECYCLE_TRANSITIONS = {
     DiracLifecycleState.COMPLETE: {DiracLifecycleState.REQUESTED},
     DiracLifecycleState.FAILED: {DiracLifecycleState.REQUESTED},
 }
-SEAT_SHAKER_TRIM_MIN = -24
-SEAT_SHAKER_TRIM_MAX = 6
-
-
 def _as_dict(value: Any) -> dict:
     """Return a nested state object only when it has the expected shape."""
     return value if isinstance(value, dict) else {}
-
-
-def _as_list(value: Any) -> list:
-    """Return a nested state array only when it has the expected shape."""
-    return value if isinstance(value, list) else []
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -88,37 +86,6 @@ def _is_finite_number(value: Any) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
-
-
-def _number(value: Any, default: float = 0) -> float:
-    """Read a finite numeric state value without accepting booleans or strings."""
-    return value if _is_finite_number(value) else default
-
-
-async def probe_htp1(
-    host: str, timeout: float = PROBE_TIMEOUT, *, port: int = 80
-) -> str | None:
-    """Open a WebSocket to the HTP-1, request its state and close again.
-
-    :return: None on success, otherwise a short human readable error.
-    """
-    url = f"ws://{host}:{port}/ws/controller"
-
-    async def _probe() -> None:
-        async with websockets.connect(url, ping_interval=None, close_timeout=2) as ws:
-            await ws.send("getmso")
-            while True:
-                message = await ws.recv()
-                if isinstance(message, str) and message.startswith("mso "):
-                    return
-
-    try:
-        await asyncio.wait_for(_probe(), timeout=timeout)
-        return None
-    except asyncio.TimeoutError:
-        return f"No response from {host}:{port} within {int(timeout)} seconds"
-    except Exception as err:  # pylint: disable=broad-exception-caught
-        return f"Could not connect to {host}:{port}: {err}"
 
 
 class HTP1Device(WebSocketDevice):
@@ -135,10 +102,6 @@ class HTP1Device(WebSocketDevice):
         self._volume_state_max_age = VOLUME_STATE_MAX_AGE
         self._clock = time.monotonic
         self._state_ready = asyncio.Event()
-        self._state_update_event = asyncio.Event()
-        self._state_update_paths: set[str] = set()
-        self._transaction_error: str | None = None
-        self._write_convergence_timeout = WRITE_CONVERGENCE_TIMEOUT
         self._dirac_switch_timeout = DIRAC_SWITCH_TIMEOUT
         self._dirac_request_id: str | None = None
         self._dirac_request_slot: int | None = None
@@ -156,7 +119,14 @@ class HTP1Device(WebSocketDevice):
         self._dirac_volume_absolute_db: float | None = None
         self._ws: Any | None = None
         self._send_lock = asyncio.Lock()
-        self._transaction_lock = asyncio.Lock()
+        self._transactions = HTP1TransactionCoordinator(
+            self,
+            state_refresh_timeout=STATE_REFRESH_TIMEOUT,
+            write_convergence_timeout=WRITE_CONVERGENCE_TIMEOUT,
+        )
+        self._state_update_event = self._transactions.state_update_event
+        self._state_update_paths = self._transactions.state_update_paths
+        self._transaction_lock = self._transactions.lock
         self._connection_generation = 0
 
         self.events.on(DeviceEvents.CONNECTED, self._on_connected)
@@ -204,7 +174,7 @@ class HTP1Device(WebSocketDevice):
         self._state = None
         self._volume_state_timestamps.clear()
         self._state_ready.set()
-        self._state_update_event.set()
+        self._transactions.wake_waiters()
         self._dirac_update_event.set()
         self._sensor_data = {}
         self.push_update()
@@ -270,8 +240,9 @@ class HTP1Device(WebSocketDevice):
         self._connection_generation += 1
         self._state = None
         self._volume_state_timestamps.clear()
-        # Wake in-flight state and Dirac lifecycle waiters on disconnect.
+        # Wake in-flight state, transaction, and Dirac lifecycle waiters.
         self._state_ready.set()
+        self._transactions.wake_waiters()
         self._dirac_update_event.set()
         self._sensor_data = {}
         self.push_update()
@@ -290,8 +261,7 @@ class HTP1Device(WebSocketDevice):
                 self._dirac_error = error
                 self._dirac_update_event.set()
             else:
-                self._transaction_error = error
-                self._state_update_event.set()
+                self._transactions.notify_receiver_error(error)
             _LOG.warning("[%s] HTP-1 command error: %s", self.log_id, error)
             return
 
@@ -367,15 +337,60 @@ class HTP1Device(WebSocketDevice):
                 for piece in data
                 if isinstance(piece, dict) and isinstance(piece.get("path"), str)
             )
-            self._state_update_paths.update(
+            update_paths = [
                 piece["path"]
                 for piece in data
                 if isinstance(piece, dict) and isinstance(piece.get("path"), str)
-            )
-            self._state_update_event.set()
+            ]
+            self._transactions.notify_state_update(update_paths)
             self._dirac_update_event.set()
             self._parse_state()
             self.push_update()
+
+    @property
+    def transaction_state(self) -> dict[str, Any] | None:
+        """Expose the current receiver snapshot through the transaction boundary."""
+        return self._state
+
+    @property
+    def transaction_commands_blocked(self) -> bool:
+        """Expose the device's Dirac write gate to the transaction coordinator."""
+        return self._dirac_commands_blocked()
+
+    async def refresh_transaction_state(self, timeout: float) -> bool:
+        """Refresh and validate the receiver snapshot without exposing transport internals."""
+        if not self._ws or not self.is_connected:
+            self._invalidate_state("cannot refresh while disconnected")
+            return False
+
+        generation = self._connection_generation
+        self._state_ready.clear()
+        if not await self.send_message("getmso"):
+            self._invalidate_state("failed to request fresh receiver state")
+            return False
+        waiter = asyncio.create_task(self._state_ready.wait())
+        try:
+            done, _pending = await asyncio.wait({waiter}, timeout=timeout)
+            if not done:
+                _LOG.warning(
+                    "[%s] Timed out waiting for fresh HTP-1 state", self.log_id
+                )
+                self._invalidate_state("timed out waiting for fresh receiver state")
+                return False
+            await waiter
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+
+        refreshed = (
+            self.is_connected
+            and self._connection_generation == generation
+            and isinstance(self._state, dict)
+        )
+        if not refreshed:
+            self._invalidate_state("connection changed during state refresh")
+        return refreshed
 
     def _invalidate_state(self, reason: str) -> None:
         """Discard an untrustworthy snapshot until a new full mso arrives."""
@@ -386,7 +401,7 @@ class HTP1Device(WebSocketDevice):
         self._state_ready.clear()
         # Wake waiters so they can observe that the current snapshot is no
         # longer usable instead of continuing with stale cached values.
-        self._state_update_event.set()
+        self._transactions.wake_waiters()
         self._dirac_update_event.set()
 
     def _record_volume_state_observation(self, paths=None) -> None:
@@ -435,49 +450,6 @@ class HTP1Device(WebSocketDevice):
             return False
         return cal["vpl"] < cal["vph"]
 
-    def _parse_state(self) -> None:
-        """Orchestrate the parsing of the HTP-1 state dictionary."""
-        if not self._state:
-            return
-
-        parsers = (
-            self._parse_power_and_volume,
-            self._parse_seat_shakers,
-            self._parse_inputs,
-            self._parse_audio_and_dirac,
-            self._parse_video_stats,
-            self._update_sensor_data,
-        )
-        for parser in parsers:
-            try:
-                parser()
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as err:
-                _LOG.warning("[%s] Ignoring malformed state section in %s: %s", self.log_id, parser.__name__, err)
-
-    def _parse_power_and_volume(self) -> None:
-        state = _as_dict(self._state)
-        power = state.get("powerIsOn", False)
-        muted = state.get("muted", False)
-        self.power = power if isinstance(power, bool) else False
-        self.muted = muted if isinstance(muted, bool) else False
-        cal = _as_dict(state.get("cal"))
-        self.zp = _number(cal.get("zeroPoint"), 0)
-        self.vpl = _number(cal.get("vpl"), -80)
-        self.vph = _number(cal.get("vph"), 12)
-        self.volume_db = _number(state.get("volume"), 0) - self.zp
-    def _parse_seat_shakers(self) -> None:
-        shaker = _as_dict(_as_dict(self._state).get("shaker"))
-        mute = shaker.get("mute", "off")
-        self.ss_mute = mute if isinstance(mute, str) else "off"
-        active = _number(shaker.get("activePreset"), -1)
-        active_index = int(active)
-        self.ss_preset = active_index + 1 if 0 <= active_index <= 5 else 0
-        presets = _as_dict(shaker.get("presets"))
-        preset = _as_dict(presets.get(str(active_index)))
-        # The top-level shaker trim is the currently applied value. Preset
-        # trim is only the saved value for that preset and may lag until saved.
-        self.ss_trim = _number(shaker.get("trim"), _number(preset.get("trim"), 0))
-
     @staticmethod
     def _is_eligible_input(info: Any) -> bool:
         """Return whether an input can be selected directly by the user.
@@ -493,96 +465,73 @@ class HTP1Device(WebSocketDevice):
         )
 
     def _parse_inputs(self) -> None:
-        state = _as_dict(self._state)
-        input_id = state.get("input", "")
-        self.source_list = []
-        self.current_source = ""
-        for inp_id, info in _as_dict(state.get("inputs")).items():
-            if not isinstance(info, dict):
-                continue
-            label = info.get("label", inp_id)
-            if not isinstance(label, str):
-                continue
-            if self._is_eligible_input(info):
-                self.source_list.append(label)
-            if inp_id == input_id:
-                self.current_source = label
+        """Refresh input selection state through the shared pure state parser.
 
-    def _parse_audio_and_dirac(self) -> None:
-        state = _as_dict(self._state)
-        audio = _as_dict(state.get("status"))
-        codec = audio.get("DECSourceProgram", "")
-        channels = audio.get("DECProgramFormat", "")
-        codec = codec if isinstance(codec, str) else ""
-        channels = channels if isinstance(channels, str) else ""
-        self.audio_format = f"{channels} {codec}".strip() if codec else (channels or "none")
-        out_codec = audio.get("SurroundMode", "")
-        out_channels = audio.get("ENCListeningFormat", "")
-        out_codec = out_codec if isinstance(out_codec, str) else ""
-        out_channels = out_channels if isinstance(out_channels, str) else ""
-        self.output_audio_format = f"{out_channels} {out_codec}".strip() if out_codec else out_channels
-        upmix = _as_dict(state.get("upmix"))
-        selected = upmix.get("select", "")
-        self.surround_mode = selected if isinstance(selected, str) else ""
-        self.sound_mode_display = sound_mode_display_values.get(self.surround_mode, self.surround_mode)
-        cal = _as_dict(state.get("cal"))
-        dirac_status = cal.get("diracactive", False)
-        self.slot_names = []
-        self._slot_index = {}
-        slots = _as_list(cal.get("slots"))
-        for idx, slot in enumerate(slots):
-            if not isinstance(slot, dict) or slot.get("valid") is not True:
-                continue
-            name = slot.get("name", "")
-            if isinstance(name, str) and name:
-                self.slot_names.append(name)
-                self._slot_index.setdefault(name, idx)
-        # The HTP-1 changes currentdiracslot before its correction has
-        # finished applying. Keep the last confirmed display value until the
-        # background lifecycle monitor verifies the final receiver snapshot.
-        if not self._dirac_display_held:
-            self.dirac_slot_name = "Dirac Off"
-            slot_idx = cal.get("currentdiracslot", 0)
-            if dirac_status == "on" and isinstance(slot_idx, int) and not isinstance(slot_idx, bool):
-                if 0 <= slot_idx < len(slots):
-                    name = _as_dict(slots[slot_idx]).get("name", "Unknown")
-                    self.dirac_slot_name = name if isinstance(name, str) else "Unknown"
-            elif dirac_status == "bypass":
-                self.dirac_slot_name = "Dirac Bypass"
-            else:
-                self.dirac_slot_name = "Dirac Off"
+        Retained as a compatibility entry point for existing callers and tests;
+        the parsing rules remain centralized in state_parser.py.
+        """
+        if not self._state:
+            return
+        parsed = parse_state(
+            self._state,
+            dirac_display_held=self._dirac_display_held,
+            current_dirac_slot_name=self.dirac_slot_name,
+            dirac_status_text=(
+                None
+                if self._dirac_lifecycle_state
+                in {DiracLifecycleState.IDLE, DiracLifecycleState.COMPLETE}
+                else self.dirac_status_text
+            ),
+            is_connected=self.is_connected,
+            log_id=self.log_id,
+        )
+        if parsed is None:
+            return
+        self.current_source = parsed.current_source
+        self.source_list = parsed.source_list
 
-    def _parse_video_stats(self) -> None:
-        vi = _as_dict(_as_dict(self._state).get("videostat"))
-        keys = ("VideoResolution", "HDRstatus", "VideoColorSpace", "VideoMode", "VideoBitDepth")
-        parts = [vi.get(key, "") for key in keys]
-        self.video_mode = " ".join(p for p in parts if isinstance(p, str) and p) or "-----"
+    def _parse_state(self) -> None:
+        """Parse the current MSO snapshot and publish its derived device values."""
+        if not self._state:
+            return
 
-    def _update_sensor_data(self) -> None:
-        state = _as_dict(self._state)
-        loudness = state.get("loudness", "off")
-        night = state.get("night", "off")
-        peq = _as_dict(state.get("peq"))
-        active = peq.get("beqActive", "")
-        self.beq_active = active if isinstance(active, str) else ""
-        self._sensor_data = {
-            "input": self.current_source,
-            "volume": str(self.volume_db),
-            "mute": "On" if self.muted else "Off",
-            "ss_trim": str(self.ss_trim),
-            "ss_mute": self.ss_mute.capitalize(),
-            "ss_preset": self.ss_preset,
-            "loudness": loudness.capitalize() if isinstance(loudness, str) else ("On" if loudness is True else "Off"),
-            "night_mode": night.capitalize() if isinstance(night, str) else ("On" if night is True else "Off"),
-            "peq": "On" if peq.get("peqsw") is True else "Off",
-            "sound_mode": self.sound_mode_display,
-            "audio_format": getattr(self, "audio_format", "none"),
-            "output_audio_format": getattr(self, "output_audio_format", ""),
-            "dirac_slot": self.dirac_status_text,
-            "video_mode": getattr(self, "video_mode", "-----"),
-            "connection": "Connected" if self.is_connected else "Disconnected",
-            "beq_active": self.beq_active or "None",
-        }
+        parsed = parse_state(
+            self._state,
+            dirac_display_held=self._dirac_display_held,
+            current_dirac_slot_name=self.dirac_slot_name,
+            dirac_status_text=(
+                None
+                if self._dirac_lifecycle_state
+                in {DiracLifecycleState.IDLE, DiracLifecycleState.COMPLETE}
+                else self.dirac_status_text
+            ),
+            is_connected=self.is_connected,
+            log_id=self.log_id,
+        )
+        if parsed is None:
+            return
+
+        self.power = parsed.power
+        self.muted = parsed.muted
+        self.zp = parsed.zp
+        self.vpl = parsed.vpl
+        self.vph = parsed.vph
+        self.volume_db = parsed.volume_db
+        self.ss_mute = parsed.ss_mute
+        self.ss_preset = parsed.ss_preset
+        self.ss_trim = parsed.ss_trim
+        self.current_source = parsed.current_source
+        self.source_list = parsed.source_list
+        self.slot_names = parsed.slot_names
+        self._slot_index = parsed.slot_index
+        self.dirac_slot_name = parsed.dirac_slot_name
+        self.sound_mode_display = parsed.sound_mode_display
+        self.surround_mode = parsed.surround_mode
+        self.audio_format = parsed.audio_format
+        self.output_audio_format = parsed.output_audio_format
+        self.video_mode = parsed.video_mode
+        self.beq_active = parsed.beq_active
+        self._sensor_data = parsed.sensor_data
 
     async def send_message(self, message: str) -> bool:
         """Send one complete WebSocket message without overlapping other writes."""
@@ -600,214 +549,80 @@ class HTP1Device(WebSocketDevice):
             _LOG.error("[%s] Send error: %s", self.log_id, err)
             return False
 
-    async def _refresh_state_locked(self) -> bool:
-        """Request a fresh receiver snapshot while holding the transaction lock."""
-        if not self._ws or not self.is_connected:
-            self._invalidate_state("cannot refresh while disconnected")
-            return False
-
-        generation = self._connection_generation
-        self._state_ready.clear()
-        if not await self.send_message("getmso"):
-            self._invalidate_state("failed to request fresh receiver state")
-            return False
-        waiter = asyncio.create_task(self._state_ready.wait())
-        try:
-            done, _pending = await asyncio.wait(
-                {waiter}, timeout=STATE_REFRESH_TIMEOUT
+    def _ensure_transactions(self) -> HTP1TransactionCoordinator:
+        """Lazily initialize the coordinator for lightweight test/device instances."""
+        transactions = getattr(self, "_transactions", None)
+        if transactions is None:
+            transactions = HTP1TransactionCoordinator(
+                self,
+                state_refresh_timeout=STATE_REFRESH_TIMEOUT,
+                write_convergence_timeout=WRITE_CONVERGENCE_TIMEOUT,
             )
-            if not done:
-                _LOG.warning(
-                    "[%s] Timed out waiting for fresh HTP-1 state", self.log_id
-                )
-                self._invalidate_state("timed out waiting for fresh receiver state")
-                return False
-            await waiter
-        finally:
-            if not waiter.done():
-                waiter.cancel()
-                await asyncio.gather(waiter, return_exceptions=True)
+            if hasattr(self, "_transaction_lock"):
+                transactions.lock = self._transaction_lock
+            if hasattr(self, "_state_update_event"):
+                transactions.state_update_event = self._state_update_event
+            if hasattr(self, "_state_update_paths"):
+                transactions.state_update_paths = self._state_update_paths
+            self._transactions = transactions
+            self._transaction_lock = transactions.lock
+            self._state_update_event = transactions.state_update_event
+            self._state_update_paths = transactions.state_update_paths
+        return transactions
 
-        refreshed = (
-            self.is_connected
-            and self._connection_generation == generation
-            and isinstance(self._state, dict)
-        )
-        if not refreshed:
-            self._invalidate_state("connection changed during state refresh")
-        return refreshed
+    @property
+    def _write_convergence_timeout(self) -> float:
+        return self._ensure_transactions().write_convergence_timeout
 
-    _MISSING = object()
+    @_write_convergence_timeout.setter
+    def _write_convergence_timeout(self, value: float) -> None:
+        self._ensure_transactions().write_convergence_timeout = value
+
+    @property
+    def _transaction_error(self) -> str | None:
+        return self._ensure_transactions().error
+
+    @_transaction_error.setter
+    def _transaction_error(self, value: str | None) -> None:
+        self._ensure_transactions().error = value
+
+    _MISSING = HTP1TransactionCoordinator.MISSING
+
+    async def _refresh_state_locked(self) -> bool:
+        return await self._ensure_transactions().refresh_state_locked()
 
     @staticmethod
     def _json_pointer_value(state: Any, path: str) -> Any:
-        """Read a JSON Pointer path, returning a sentinel when it is absent."""
-        missing = HTP1Device._MISSING
-        if not isinstance(path, str) or not path.startswith("/"):
-            return missing
-        current = state
-        for raw_segment in path[1:].split("/"):
-            if re.search(r"~(?![01])", raw_segment):
-                return missing
-            segment = raw_segment.replace("~1", "/").replace("~0", "~")
-            if isinstance(current, dict):
-                if segment not in current:
-                    return missing
-                current = current[segment]
-            elif isinstance(current, list):
-                if not segment.isdecimal():
-                    return missing
-                index = int(segment)
-                if index >= len(current):
-                    return missing
-                current = current[index]
-            else:
-                return missing
-        return current
+        return HTP1TransactionCoordinator.json_pointer_value(state, path)
 
+    # Retained as compatibility helpers for existing device-level tests and
+    # callers. The coordinator deliberately calls its own implementations.
     def _transaction_mismatch_path(
         self, expected_state: dict[str, Any], operations: list[dict[str, Any]]
     ) -> str | None:
-        """Return the first touched path that differs, without logging transient state."""
-        if not isinstance(self._state, dict):
-            return "<no state>"
-        for path in dict.fromkeys(operation["path"] for operation in operations):
-            expected = self._json_pointer_value(expected_state, path)
-            actual = self._json_pointer_value(self._state, path)
-            if expected is self._MISSING or actual is self._MISSING:
-                if expected is not actual:
-                    return path
-            elif expected != actual:
-                return path
-        return None
+        return self._ensure_transactions().mismatch_path(expected_state, operations)
 
     def _transaction_matches_state(
         self, expected_state: dict[str, Any], operations: list[dict[str, Any]]
     ) -> bool:
-        """Quiet predicate used while waiting for live receiver-state convergence."""
-        return self._transaction_mismatch_path(expected_state, operations) is None
+        return self._ensure_transactions().matches_state(expected_state, operations)
 
     @staticmethod
     def _paths_overlap(first: str, second: str) -> bool:
-        """Return whether two JSON Pointer paths refer to overlapping state."""
-        return (
-            first == second
-            or first.startswith(second.rstrip("/") + "/")
-            or second.startswith(first.rstrip("/") + "/")
-        )
-
-    async def _wait_for_transaction_update_locked(
-        self, expected_state: dict[str, Any], operations: list[dict[str, Any]]
-    ) -> None:
-        """Wait briefly for a relevant live patch; the full snapshot remains authoritative."""
-        paths = [operation["path"] for operation in operations]
-        if self._transaction_matches_state(expected_state, operations):
-            # An idempotent write still receives a confirming getmso below.
-            return
-
-        deadline = asyncio.get_running_loop().time() + self._write_convergence_timeout
-        while True:
-            if self._transaction_error:
-                return
-            relevant_update = any(
-                self._paths_overlap(updated, target)
-                for updated in self._state_update_paths
-                for target in paths
-            )
-            if relevant_update and self._transaction_matches_state(expected_state, operations):
-                return
-
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                _LOG.warning(
-                    "[%s] Timed out waiting for live state convergence; confirming with getmso",
-                    self.log_id,
-                )
-                return
-
-            self._state_update_event.clear()
-            try:
-                await asyncio.wait_for(self._state_update_event.wait(), timeout=remaining)
-            except asyncio.TimeoutError:
-                _LOG.warning(
-                    "[%s] Timed out waiting for live state convergence; confirming with getmso",
-                    self.log_id,
-                )
-                return
+        return HTP1TransactionCoordinator.paths_overlap(first, second)
 
     async def _execute_transaction_locked(
         self,
         operations: list[dict[str, Any]],
         *,
         allow_during_dirac: bool = False,
+        refresh_after_update: bool = True,
     ) -> bool:
-        """Write, await live convergence, then confirm one receiver snapshot."""
-        if not operations:
-            return True
-        if self._dirac_commands_blocked() and not allow_during_dirac:
-            _LOG.warning("[%s] Rejecting state write while Dirac is applying", self.log_id)
-            return False
-        if not isinstance(self._state, dict):
-            return False
-
-        expected_state = copy.deepcopy(self._state)
-        try:
-            for operation in operations:
-                apply_json_patch(
-                    expected_state,
-                    operation["op"],
-                    operation["path"],
-                    operation.get("value"),
-                )
-        except (KeyError, IndexError, TypeError, ValueError) as err:
-            _LOG.error("[%s] Cannot prepare transaction readback: %s", self.log_id, err)
-            return False
-
-        payload = json.dumps(operations, separators=(",", ":"))
-        self._state_update_paths.clear()
-        self._state_update_event.clear()
-        self._transaction_error = None
-        if not await self.send_message(f"changemso {payload}"):
-            return False
-
-        await self._wait_for_transaction_update_locked(expected_state, operations)
-        if self._transaction_error:
-            _LOG.warning(
-                "[%s] Receiver rejected state transaction: %s",
-                self.log_id,
-                self._transaction_error,
-            )
-            return False
-        if not await self._refresh_state_locked():
-            return False
-        if self._transaction_error:
-            _LOG.warning(
-                "[%s] Receiver rejected state transaction: %s",
-                self.log_id,
-                self._transaction_error,
-            )
-            return False
-        mismatch_path = self._transaction_mismatch_path(expected_state, operations)
-        if mismatch_path is None:
-            return True
-        if mismatch_path == "<no state>":
-            _LOG.error("[%s] Receiver did not apply transaction path: no state returned", self.log_id)
-        else:
-            expected = self._json_pointer_value(expected_state, mismatch_path)
-            actual = self._json_pointer_value(self._state, mismatch_path)
-            if expected is self._MISSING or actual is self._MISSING:
-                _LOG.error(
-                    "[%s] Receiver did not apply transaction path %s",
-                    self.log_id,
-                    mismatch_path,
-                )
-            else:
-                _LOG.error(
-                    "[%s] Receiver state mismatch after transaction at %s",
-                    self.log_id,
-                    mismatch_path,
-                )
-        return False
+        return await self._ensure_transactions().execute_locked(
+            operations,
+            allow_during_dirac=allow_during_dirac,
+            refresh_after_update=refresh_after_update,
+        )
 
     def _set_dirac_lifecycle_state(self, state: DiracLifecycleState) -> None:
         """Apply a legal lifecycle transition and publish visible status changes."""
@@ -1166,11 +981,200 @@ class HTP1Device(WebSocketDevice):
             {"op": "replace", "path": "/shaker/mute", "value": status}
         ])
     
+    def get_number_value(self, control: str) -> int | float | None:
+        """Return a Number control's live MSO value without preset fallbacks."""
+        spec = NUMBER_CONTROL_SPECS.get(control)
+        if spec is None or not isinstance(self._state, dict):
+            return None
+        value = self._json_pointer_value(self._state, spec["path"])
+        return value if _is_finite_number(value) else None
+
+    def _number_output_is_active(self, control: str, spec: dict[str, Any]) -> bool:
+        """Allow shaker writes only when MSO reports a valid, non-off output."""
+        if not spec["requires_shaker_output"]:
+            return True
+        shaker = _as_dict(self._state.get("shaker"))
+        output = shaker.get("output")
+        normalized_output = output.strip().lower() if isinstance(output, str) else ""
+        if normalized_output not in VALID_SEAT_SHAKER_OUTPUTS:
+            _LOG.warning(
+                "[%s] Rejecting %s write while seat shaker output is off or invalid: %r",
+                self.log_id,
+                control,
+                output,
+            )
+            return False
+        return True
+
+    async def _write_number_value_locked(
+        self, control: str, spec: dict[str, Any], value: int | float
+    ) -> bool:
+        """Write a validated Number target while the transaction lock is held."""
+        path = spec["path"]
+        current = self._json_pointer_value(self._state, path)
+        if not _is_finite_number(current):
+            _LOG.warning(
+                "[%s] Cannot set %s without a valid live MSO value", self.log_id, control
+            )
+            return False
+
+        if not self._number_output_is_active(control, spec):
+            return False
+
+        _LOG.info("[%s] Setting %s to %s dB", self.log_id, control, value)
+        return await self._execute_transaction_locked(
+            [{"op": "replace", "path": path, "value": value}],
+            refresh_after_update=False,
+        )
+
+    async def set_number_value(self, control: str, value: int | float) -> bool:
+        """Set an absolute Number value using live state and out-of-band confirmation."""
+        spec = NUMBER_CONTROL_SPECS.get(control)
+        if spec is None or not _is_finite_number(value):
+            return False
+
+        minimum = spec["min"]
+        maximum = spec["max"]
+        step = spec["step"]
+        if not minimum <= value <= maximum:
+            _LOG.warning(
+                "[%s] Rejecting out-of-range %s value: %r", self.log_id, control, value
+            )
+            return False
+        step_position = (value - minimum) / step
+        if not math.isclose(
+            step_position, round(step_position), rel_tol=0, abs_tol=1e-8
+        ):
+            _LOG.warning("[%s] Rejecting off-step %s value: %r", self.log_id, control, value)
+            return False
+
+        if self._dirac_commands_blocked():
+            return False
+        async with self._transaction_lock:
+            if self._dirac_commands_blocked() or not self.is_connected:
+                return False
+            if not isinstance(self._state, dict):
+                return False
+            return await self._write_number_value_locked(control, spec, value)
+
+    async def adjust_number_value(
+        self, control: str, direction: int, step: int | float | None = None
+    ) -> bool:
+        """Increment or decrement a Number using its latest cached live MSO value."""
+        spec = NUMBER_CONTROL_SPECS.get(control)
+        if (
+            spec is None
+            or isinstance(direction, bool)
+            or not isinstance(direction, int)
+            or direction not in (-1, 1)
+        ):
+            return False
+
+        increment = spec["step"] if step is None else step
+        _LOG.info(
+            "[%s] Number adjustment entered: control=%s direction=%s step=%r",
+            self.log_id,
+            control,
+            "increment" if direction == 1 else "decrement",
+            increment,
+        )
+        if not _is_finite_number(increment) or increment <= 0:
+            return False
+        step_multiple = increment / spec["step"]
+        valid_step = (
+            step_multiple >= 1
+            and math.isclose(
+                step_multiple, round(step_multiple), rel_tol=0, abs_tol=1e-8
+            )
+            if _is_finite_number(step_multiple)
+            else math.isclose(
+                math.fmod(increment, spec["step"]), 0, rel_tol=0, abs_tol=1e-8
+            )
+        )
+        if not valid_step:
+            _LOG.warning(
+                "[%s] Rejecting incompatible %s adjustment step: %r",
+                self.log_id,
+                control,
+                increment,
+            )
+            return False
+
+        if self._dirac_commands_blocked():
+            return False
+        async with self._transaction_lock:
+            if self._dirac_commands_blocked() or not self.is_connected:
+                return False
+            if not isinstance(self._state, dict):
+                return False
+
+            current = self._json_pointer_value(self._state, spec["path"])
+            if not _is_finite_number(current):
+                _LOG.warning(
+                    "[%s] Cannot adjust %s without a valid live MSO value",
+                    self.log_id,
+                    control,
+                )
+                return False
+
+            minimum = spec["min"]
+            maximum = spec["max"]
+            base_step = spec["step"]
+            current_position = (current - minimum) / base_step
+            if (
+                not minimum <= current <= maximum
+                or not math.isclose(
+                    current_position, round(current_position), rel_tol=0, abs_tol=1e-8
+                )
+            ):
+                _LOG.warning(
+                    "[%s] Cannot adjust %s from invalid or off-step live value: %r",
+                    self.log_id,
+                    control,
+                    current,
+                )
+                return False
+
+            if not self._number_output_is_active(control, spec):
+                return False
+
+            target = min(maximum, max(minimum, current + direction * increment))
+            target = round(
+                minimum + round((target - minimum) / base_step) * base_step, 10
+            )
+            if math.isclose(target, current, rel_tol=0, abs_tol=1e-10):
+                _LOG.info(
+                    "[%s] Number adjustment is already at its limit: control=%s current=%s direction=%s",
+                    self.log_id,
+                    control,
+                    current,
+                    "increment" if direction == 1 else "decrement",
+                )
+                return True
+
+            _LOG.info(
+                "[%s] Number adjustment calculated: control=%s current=%s target=%s step=%s",
+                self.log_id,
+                control,
+                current,
+                target,
+                increment,
+            )
+            success = await self._write_number_value_locked(control, spec, target)
+            _LOG.info(
+                "[%s] Number adjustment write finished: control=%s target=%s success=%s",
+                self.log_id,
+                control,
+                target,
+                success,
+            )
+            return success
+
     async def set_ss_trim(self, trim: int) -> bool:
         if (
             isinstance(trim, bool)
             or not isinstance(trim, int)
-            or not SEAT_SHAKER_TRIM_MIN <= trim <= SEAT_SHAKER_TRIM_MAX
+            or not NUMBER_CONTROL_SPECS["seat_shaker_trim"]["min"] <= trim <= NUMBER_CONTROL_SPECS["seat_shaker_trim"]["max"]
         ):
             _LOG.warning("[%s] Rejecting invalid seat shaker trim: %r", self.log_id, trim)
             return False
@@ -1607,103 +1611,23 @@ class HTP1Device(WebSocketDevice):
             return False
 
     def _get_sub_channels(self) -> list[str]:
-        """Return the single LFE path used for BEQ before Dirac processing.
-
-        PEQ Pre is required for BEQ compatibility. In the HTP-1 MSO this
-        signal is represented by the sub1 PEQ channel; it must not be copied
-        independently to the post-Dirac subwoofer outputs.
-        """
-        return ["sub1"]
+        """Return the HTP-1 pre-Dirac LFE PEQ channel used for BEQ."""
+        return list(BEQ_CHANNELS)
 
     def _find_empty_peq_slot(self, start_slot: int = BEQ_SLOT_START, ch: str | None = None) -> int | None:
-        """Find a reusable band with a complete PEQ record for this channel."""
-        if (
-            not self._state
-            or isinstance(start_slot, bool)
-            or not isinstance(start_slot, int)
-            or not isinstance(ch, str)
-        ):
-            return None
-
-        peq = _as_dict(self._state.get("peq"))
-        slots = _as_list(peq.get("slots"))
-        required = ("Fc", "gaindB", "Q", "FilterType")
-
-        for index in range(max(0, start_slot), min(BEQ_SLOT_END + 1, len(slots))):
-            slot = _as_dict(slots[index])
-            channels = _as_dict(slot.get("channels"))
-            channel_data = _as_dict(channels.get(ch))
-            if not all(key in channel_data for key in required):
-                continue
-
-            freq = channel_data.get("Fc")
-            gain = channel_data.get("gaindB")
-            q_value = channel_data.get("Q")
-            filter_type = channel_data.get("FilterType")
-            if (
-                not _is_finite_number(freq)
-                or not _is_finite_number(gain)
-                or not _is_finite_number(q_value)
-                or isinstance(filter_type, bool)
-                or not isinstance(filter_type, int)
-                or filter_type not in FILTER_TYPE_MAP.values()
-            ):
-                continue
-            if gain == 0 or channel_data.get("beq") is True:
-                return index
-
-        return None
+        """Compatibility wrapper for the pure BEQ slot-selection helper."""
+        return find_empty_peq_slot(self._state, start_slot, ch)
 
     def _get_peq_path(self, slot_idx: int, channel: str, attribute: str) -> str:
-        """Helper to construct the JSON path for PEQ modifications."""
-        return f"/peq/slots/{slot_idx}/channels/{channel}/{attribute}"
+        """Compatibility wrapper for BEQ PEQ JSON Pointer construction."""
+        return get_peq_path(slot_idx, channel, attribute)
 
     def _build_clear_beq_ops(self) -> list[dict[str, Any]] | None:
-        """Reset every BEQ-tagged band, including legacy subwoofer tags."""
-        if not self._state:
-            return None
-
-        peq = self._state.get("peq")
-        if not isinstance(peq, dict):
-            return None
-        slots = peq.get("slots")
-        if not isinstance(slots, list) or not slots:
-            return None
-
-        ops: list[dict[str, Any]] = []
-        required = ("Fc", "gaindB", "Q", "FilterType")
-        for index, slot in enumerate(slots[:BEQ_SLOT_END + 1]):
-            channels = _as_dict(_as_dict(slot).get("channels"))
-            for channel, raw_channel_data in channels.items():
-                if not isinstance(channel, str):
-                    continue
-                channel_data = _as_dict(raw_channel_data)
-                if channel_data.get("beq") is not True:
-                    continue
-                filter_type = channel_data.get("FilterType")
-                if (
-                    not all(key in channel_data for key in required)
-                    or any(not _is_finite_number(channel_data.get(key)) for key in ("Fc", "gaindB", "Q"))
-                    or isinstance(filter_type, bool)
-                    or not isinstance(filter_type, int)
-                    or filter_type not in FILTER_TYPE_MAP.values()
-                ):
-                    _LOG.error(
-                        "[%s] Cannot clear malformed BEQ slot %d for %s",
-                        self.log_id, index, channel,
-                    )
-                    return None
-                ops.extend([
-                    {"op": "replace", "path": self._get_peq_path(index, channel, "Fc"), "value": 100},
-                    {"op": "replace", "path": self._get_peq_path(index, channel, "gaindB"), "value": 0},
-                    {"op": "replace", "path": self._get_peq_path(index, channel, "Q"), "value": 1},
-                    {"op": "replace", "path": self._get_peq_path(index, channel, "FilterType"), "value": 0},
-                    {"op": "remove", "path": self._get_peq_path(index, channel, "beq")},
-                ])
-
-        if "beqActive" in peq:
-            ops.append({"op": "remove", "path": "/peq/beqActive"})
-        return ops
+        """Build cleanup operations without performing receiver I/O."""
+        operations = build_clear_beq_ops(self._state)
+        if operations is None:
+            _LOG.error("[%s] Unable to safely build BEQ cleanup operations", self.log_id)
+        return operations
 
     async def clear_beq(self) -> bool:
         """Clear BEQ-tagged bands, including tags left on legacy sub channels."""
@@ -1731,152 +1655,16 @@ class HTP1Device(WebSocketDevice):
             return await self._load_beq_locked(title, filters)
 
     async def _load_beq_locked(self, title: str, filters: list[dict]) -> bool:
-        """Build and apply a BEQ transaction while holding the transaction lock."""
-        if not self._state or not isinstance(title, str) or not title.strip():
-            return False
-        if not isinstance(filters, list) or not 1 <= len(filters) <= BEQ_SLOT_END + 1:
-            return False
-
-        # Match the HTP-1 BEQ application path: normalize numeric values to
-        # the processor limits rather than rejecting imported catalogue data.
-        normalized_filters: list[dict[str, Any]] = []
-        for filt in filters:
-            if not isinstance(filt, dict):
-                return False
-            filter_type = filt.get("type", "PeakingEQ")
-            if not isinstance(filter_type, str) or filter_type not in FILTER_TYPE_MAP:
-                return False
-            values = {key: filt.get(key, default) for key, default in (
-                ("freq", 100), ("gain", 0), ("q", 1)
-            )}
-            if any(
-                not _is_finite_number(value)
-                for value in values.values()
-            ):
-                return False
-            normalized_filters.append({
-                "type": filter_type,
-                "freq": min(max(values["freq"], 10), 20000),
-                "gain": min(max(values["gain"], -99), 20),
-                "q": min(max(values["q"], 0.1), 10),
-            })
-
-        peq = self._state.get("peq")
-        if not isinstance(peq, dict) or not isinstance(peq.get("peqsw"), bool):
-            _LOG.warning("[%s] BEQ requires a valid PEQ state", self.log_id)
-            return False
-        slots = peq.get("slots")
-        if not isinstance(slots, list) or not slots:
-            return False
-        if peq.get("location") != "pre":
-            _LOG.warning(
-                "[%s] BEQ requires PEQ Location to be Pre-Dirac; current placement is %r",
-                self.log_id, peq.get("location"),
-            )
+        """Build and apply one BEQ transaction while holding the transaction lock."""
+        operations, error = build_load_beq_ops(self._state, title, filters)
+        if operations is None:
+            _LOG.warning("[%s] BEQ preflight failed: %s", self.log_id, error or "unknown validation error")
             return False
 
-        # BEQ must run before Dirac so it modifies the LFE channel signal,
-        # not individual post-Dirac subwoofer outputs. In the HTP-1 MSO,
-        # sub1 is the Pre-PEQ LFE path.
-        sub_channels = self._get_sub_channels()
-
-        next_slot = BEQ_SLOT_START
-        filter_ops: list[dict[str, Any]] = []
-        for filt in normalized_filters:
-            last_slot = None
-            for channel in sub_channels:
-                slot_idx = self._find_empty_peq_slot(next_slot, channel)
-                if slot_idx is None:
-                    _LOG.warning(
-                        "[%s] Not enough free PEQ slots for BEQ '%s' on %s (%d filters)",
-                        self.log_id, title, channel, len(filters),
-                    )
-                    return False
-
-                filter_ops.extend([
-                    {"op": "replace", "path": self._get_peq_path(slot_idx, channel, "Fc"), "value": filt["freq"]},
-                    {"op": "replace", "path": self._get_peq_path(slot_idx, channel, "gaindB"), "value": filt["gain"]},
-                    {"op": "replace", "path": self._get_peq_path(slot_idx, channel, "Q"), "value": filt["q"]},
-                    {"op": "replace", "path": self._get_peq_path(slot_idx, channel, "FilterType"), "value": FILTER_TYPE_MAP[filt["type"]]},
-                    {"op": "add", "path": self._get_peq_path(slot_idx, channel, "beq"), "value": True},
-                ])
-                last_slot = slot_idx if last_slot is None else max(last_slot, slot_idx)
-            if last_slot is None:
-                return False
-            next_slot = last_slot + 1
-
-        clear_ops = self._build_clear_beq_ops()
-        if clear_ops is None:
-            return False
-
-        # Send cleanup and replacement together. A preflight or send failure
-        # no longer clears the current BEQ in a separate earlier transaction.
-        ops = clear_ops + filter_ops + [
-            {"op": "add", "path": "/peq/beqActive", "value": title.strip()},
-            {"op": "replace", "path": "/peq/peqsw", "value": True},
-        ]
-        success = await self._execute_transaction_locked(ops)
+        # Cleanup and replacement remain one atomic transaction. The pure
+        # builder routes every newly loaded filter to the pre-Dirac sub1 path.
+        success = await self._execute_transaction_locked(operations)
         if success:
             self.beq_active = title.strip()
             _LOG.info("[%s] BEQ loaded: %s (%d filters)", self.log_id, title.strip(), len(filters))
         return success
-
-
-def apply_json_patch(target: dict | list, op: str, path_str: str, value: Any = None) -> None:
-    """Apply a single JSON patch operation to a target dictionary/list."""
-    if not isinstance(target, (dict, list)) or not isinstance(path_str, str) or not path_str.startswith("/"):
-        raise ValueError("Invalid JSON patch target or path")
-    if op not in ("add", "remove", "replace"):
-        raise ValueError(f"Unsupported JSON patch operation: {op}")
-
-    raw_path = path_str[1:].split("/")
-    path = []
-    for segment in raw_path:
-        if re.search(r"~(?![01])", segment):
-            raise ValueError("Invalid JSON pointer escape")
-        path.append(segment.replace("~1", "/").replace("~0", "~"))
-    final_key = path.pop()
-
-    current = target
-    for node in path:
-        if isinstance(current, list):
-            if not node.isdecimal():
-                raise ValueError("Invalid JSON patch array index")
-            index = int(node)
-            if index >= len(current):
-                raise IndexError("JSON patch array index out of range")
-            current = current[index]
-        elif isinstance(current, dict):
-            current = current[node]
-        else:
-            raise TypeError("JSON patch path traverses a scalar value")
-
-    if isinstance(current, list):
-        if op == "add" and final_key == "-":
-            current.append(value)
-            return
-        if not final_key.isdecimal():
-            raise ValueError("Invalid JSON patch array index")
-        index = int(final_key)
-        if op == "add":
-            if index > len(current):
-                raise IndexError("JSON patch insertion index out of range")
-            current.insert(index, value)
-        elif index >= len(current):
-            raise IndexError("JSON patch array index out of range")
-        elif op == "remove":
-            del current[index]
-        else:
-            current[index] = value
-    elif isinstance(current, dict):
-        if op == "remove":
-            current.pop(final_key, None)
-        elif op == "replace":
-            if final_key not in current:
-                raise KeyError(final_key)
-            current[final_key] = value
-        else:
-            current[final_key] = value
-    else:
-        raise TypeError("JSON patch target is a scalar value")
-
