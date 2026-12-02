@@ -12,6 +12,8 @@ from intg_monoprice_htp1.media_player import HTP1MediaPlayer
 from intg_monoprice_htp1.remote import HTP1Remote
 from intg_monoprice_htp1.sensor import create_sensors
 from intg_monoprice_htp1.selector import create_selects
+from intg_monoprice_htp1.number import create_numbers
+
 
 
 class HTP1Driver(BaseIntegrationDriver[HTP1Device, HTP1Config]):
@@ -25,6 +27,7 @@ class HTP1Driver(BaseIntegrationDriver[HTP1Device, HTP1Config]):
                 HTP1Remote,
                 lambda cfg, dev: create_sensors(cfg, dev),
                 lambda cfg, dev: create_selects(cfg, dev),
+                lambda cfg, dev: create_numbers(cfg, dev),
             ],
             driver_id="monoprice_htp1",
             # Start the persistent HTP-1 WebSocket connection before registering entities.

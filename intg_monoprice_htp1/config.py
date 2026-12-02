@@ -6,7 +6,6 @@ Monoprice HTP-1 configuration for Unfolded Circle integration.
 """
 
 from dataclasses import dataclass
-from ucapi_framework import BaseConfigManager
 
 
 DEFAULT_PORT = 80
@@ -32,8 +31,3 @@ class HTP1Config:
         if not MIN_PORT <= self.port <= MAX_PORT:
             raise ValueError(f"HTP-1 port must be between {MIN_PORT} and {MAX_PORT}")
 
-
-class HTP1ConfigManager(BaseConfigManager[HTP1Config]):
-    """Configuration manager with automatic JSON persistence."""
-
-    pass

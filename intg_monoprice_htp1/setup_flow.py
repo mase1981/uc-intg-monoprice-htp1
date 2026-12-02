@@ -10,7 +10,7 @@ from typing import Any
 from ucapi import RequestUserInput
 from ucapi_framework import BaseSetupFlow
 from intg_monoprice_htp1.config import DEFAULT_PORT, HTP1Config
-from intg_monoprice_htp1.device import probe_htp1
+from intg_monoprice_htp1.probe import probe_htp1
 
 _LOG = logging.getLogger(__name__)
 
