@@ -25,12 +25,12 @@ from intg_monoprice_htp1.json_patch import apply_json_patch
 from intg_monoprice_htp1.state_parser import parse_state
 from intg_monoprice_htp1.transactions import HTP1TransactionCoordinator
 from intg_monoprice_htp1.beq import (
-    BEQ_CHANNELS,
     BEQ_SLOT_START,
     build_clear_beq_ops,
     build_load_beq_ops,
     find_empty_peq_slot,
     get_peq_path,
+    resolve_beq_channels,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1611,8 +1611,9 @@ class HTP1Device(WebSocketDevice):
             return False
 
     def _get_sub_channels(self) -> list[str]:
-        """Return the HTP-1 pre-Dirac LFE PEQ channel used for BEQ."""
-        return list(BEQ_CHANNELS)
+        """Return the currently eligible PEQ channels from receiver state."""
+        channels, _ = resolve_beq_channels(self._state)
+        return channels or []
 
     def _find_empty_peq_slot(self, start_slot: int = BEQ_SLOT_START, ch: str | None = None) -> int | None:
         """Compatibility wrapper for the pure BEQ slot-selection helper."""
@@ -1630,7 +1631,7 @@ class HTP1Device(WebSocketDevice):
         return operations
 
     async def clear_beq(self) -> bool:
-        """Clear BEQ-tagged bands, including tags left on legacy sub channels."""
+        """Clear BEQ-tagged bands across all channels, including legacy tags."""
         if self._dirac_commands_blocked():
             return False
         async with self._transaction_lock:
@@ -1655,14 +1656,14 @@ class HTP1Device(WebSocketDevice):
             return await self._load_beq_locked(title, filters)
 
     async def _load_beq_locked(self, title: str, filters: list[dict]) -> bool:
-        """Build and apply one BEQ transaction while holding the transaction lock."""
+        """Preflight and apply one complete BEQ transaction under the transaction lock."""
         operations, error = build_load_beq_ops(self._state, title, filters)
         if operations is None:
             _LOG.warning("[%s] BEQ preflight failed: %s", self.log_id, error or "unknown validation error")
             return False
 
         # Cleanup and replacement remain one atomic transaction. The pure
-        # builder routes every newly loaded filter to the pre-Dirac sub1 path.
+        # builder preflights every target channel before any receiver writes.
         success = await self._execute_transaction_locked(operations)
         if success:
             self.beq_active = title.strip()

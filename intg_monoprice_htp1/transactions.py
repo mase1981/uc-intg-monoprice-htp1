@@ -18,6 +18,7 @@ _LOG = logging.getLogger(__name__)
 
 STATE_REFRESH_TIMEOUT = 5.0
 WRITE_CONVERGENCE_TIMEOUT = 2.0
+POST_READBACK_CONVERGENCE_TIMEOUT = 1.5
 
 
 class _TransactionDevice(Protocol):
@@ -52,18 +53,26 @@ class HTP1TransactionCoordinator:
         *,
         state_refresh_timeout: float = STATE_REFRESH_TIMEOUT,
         write_convergence_timeout: float = WRITE_CONVERGENCE_TIMEOUT,
+        post_readback_convergence_timeout: float = POST_READBACK_CONVERGENCE_TIMEOUT,
     ):
         self.device = device
         self.lock = asyncio.Lock()
         self.state_update_event = asyncio.Event()
         self.state_update_paths: set[str] = set()
+        self.state_update_sequence = 0
+        self.state_update_path_versions: dict[str, int] = {}
         self.error: str | None = None
         self.state_refresh_timeout = state_refresh_timeout
         self.write_convergence_timeout = write_convergence_timeout
+        self.post_readback_convergence_timeout = post_readback_convergence_timeout
 
     def notify_state_update(self, paths: list[str]) -> None:
         """Record receiver patch paths and wake the active transaction waiter."""
-        self.state_update_paths.update(paths)
+        if paths:
+            self.state_update_sequence += 1
+            for path in paths:
+                self.state_update_paths.add(path)
+                self.state_update_path_versions[path] = self.state_update_sequence
         self.state_update_event.set()
 
     def notify_receiver_error(self, error: str) -> None:
@@ -178,6 +187,65 @@ class HTP1TransactionCoordinator:
                 )
                 return
 
+    @staticmethod
+    def _is_volume_only_transaction(operations: list[dict[str, Any]]) -> bool:
+        """Limit late post-readback confirmation to direct master-volume writes."""
+        return bool(operations) and all(
+            operation.get("path") == "/volume" for operation in operations
+        )
+
+    async def wait_for_late_convergence_locked(
+        self,
+        expected_state: dict[str, Any],
+        operations: list[dict[str, Any]],
+        *,
+        after_sequence: int,
+        timeout: float,
+    ) -> bool:
+        """Accept only a matching state observed after the stale full readback."""
+        device = self.device
+        target_paths = [operation["path"] for operation in operations]
+        deadline = asyncio.get_running_loop().time() + timeout
+
+        while True:
+            if self.error or not isinstance(device.transaction_state, dict):
+                return False
+
+            relevant_late_update = any(
+                version > after_sequence
+                and self.paths_overlap(updated_path, target_path)
+                for updated_path, version in self.state_update_path_versions.items()
+                for target_path in target_paths
+            )
+            if relevant_late_update and self.matches_state(expected_state, operations):
+                _LOG.info(
+                    "[%s] Receiver volume state converged after stale getmso readback",
+                    device.log_id,
+                )
+                return True
+
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+
+            self.state_update_event.clear()
+            # Recheck after clearing to avoid losing an update at the wait boundary.
+            if self.error or not isinstance(device.transaction_state, dict):
+                return False
+            relevant_late_update = any(
+                version > after_sequence
+                and self.paths_overlap(updated_path, target_path)
+                for updated_path, version in self.state_update_path_versions.items()
+                for target_path in target_paths
+            )
+            if relevant_late_update and self.matches_state(expected_state, operations):
+                continue
+
+            try:
+                await asyncio.wait_for(self.state_update_event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return False
+
     async def execute_locked(
         self,
         operations: list[dict[str, Any]],
@@ -225,10 +293,14 @@ class HTP1TransactionCoordinator:
             return False
         # Number controls can trust a matching out-of-band patch as confirmation.
         # Keep the full getmso fallback when no matching update arrived.
+        update_sequence_before_refresh = None
         if not (
             not refresh_after_update
             and self.matches_state(expected_state, operations)
         ):
+            # A live patch received after this point but after a stale mso response
+            # can confirm convergence; earlier patches cannot.
+            update_sequence_before_refresh = self.state_update_sequence
             if not await self.refresh_state_locked():
                 return False
         if self.error:
@@ -240,6 +312,17 @@ class HTP1TransactionCoordinator:
             return False
         mismatch_path = self.mismatch_path(expected_state, operations)
         if mismatch_path is None:
+            return True
+        if (
+            update_sequence_before_refresh is not None
+            and self._is_volume_only_transaction(operations)
+            and await self.wait_for_late_convergence_locked(
+                expected_state,
+                operations,
+                after_sequence=update_sequence_before_refresh,
+                timeout=self.post_readback_convergence_timeout,
+            )
+        ):
             return True
         if mismatch_path == "<no state>":
             _LOG.error("[%s] Receiver did not apply transaction path: no state returned", device.log_id)

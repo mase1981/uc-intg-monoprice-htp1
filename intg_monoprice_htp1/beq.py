@@ -1,17 +1,19 @@
 """Pure BEQ validation and HTP-1 PEQ JSON Patch construction.
 
-This module deliberately does not perform receiver I/O. BEQ is applied to the
-pre-Dirac LFE path only: on the HTP-1 that path is represented by PEQ channel
-sub1. Legacy BEQ tags on other channels are still cleared safely.
+Pre placement uses the LFE PEQ channel (sub1) before Dirac. Post placement
+replicates filters across every configured subwoofer output, but only while
+Dirac is Off or Bypassed. This module performs no receiver I/O.
 """
 
 import math
+import re
 from typing import Any
 
 FILTER_TYPE_MAP = {"PeakingEQ": 0, "LowShelf": 1, "HighShelf": 2}
 BEQ_SLOT_START = 0
 BEQ_SLOT_END = 15
-BEQ_CHANNELS = ("sub1",)
+NEUTRAL_FILTER = {"Fc": 100, "gaindB": 0, "Q": 1, "FilterType": 0}
+_SUB_CHANNEL_PATTERN = re.compile(r"^sub[0-9]+$", re.IGNORECASE)
 
 
 def _as_dict(value: Any) -> dict:
@@ -28,9 +30,80 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
+def resolve_beq_channels(state: dict[str, Any] | None) -> tuple[list[str] | None, str | None]:
+    """Resolve BEQ target channels from the current receiver state.
+
+    Pre placement uses the LFE PEQ path represented by sub1. Post placement
+    duplicates filters across every present subwoofer output and is safe only
+    when Dirac is explicitly off or bypassed.
+    """
+    if not isinstance(state, dict):
+        return None, "receiver state is unavailable"
+
+    peq = _as_dict(state.get("peq"))
+    location = peq.get("location")
+    if location == "pre":
+        return ["sub1"], None
+    if location != "post":
+        return None, f"unknown PEQ placement: {location!r}"
+
+    cal = _as_dict(state.get("cal"))
+    dirac_state = cal.get("diracactive")
+    if dirac_state not in ("off", "bypass"):
+        return None, f"Post PEQ requires Dirac Off or Bypass; current Dirac state is {dirac_state!r}"
+
+    groups = _as_dict(_as_dict(state.get("speakers")).get("groups"))
+    channels = sorted(
+        (
+            name for name, group in groups.items()
+            if isinstance(name, str)
+            and _SUB_CHANNEL_PATTERN.fullmatch(name)
+            and _as_dict(group).get("present") is True
+        ),
+        key=lambda name: int(name[3:]),
+    )
+    if not channels:
+        return None, "Post PEQ has no configured subwoofer outputs"
+    return channels, None
+
+
+def get_beq_eligibility(state: dict[str, Any] | None) -> tuple[list[str] | None, str | None]:
+    """Apply receiver permission and calibration gates, then resolve channels."""
+    if not isinstance(state, dict):
+        return None, "receiver state is unavailable"
+
+    cal = _as_dict(state.get("cal"))
+    allow_beq = cal.get("allowBEQ")
+    if "allowBEQ" in cal and allow_beq != "yes":
+        return None, "BEQ is disabled by the receiver (cal.allowBEQ is not 'yes')"
+    if cal.get("caltoolconnected") is True:
+        return None, "BEQ cannot be loaded while the Dirac calibration tool is connected"
+    if "caltoolconnected" in cal and cal["caltoolconnected"] is not False:
+        return None, "receiver calibration-tool connection state is unknown"
+
+    return resolve_beq_channels(state)
+
+
 def get_peq_path(slot_idx: int, channel: str, attribute: str) -> str:
     """Construct a JSON Pointer for one HTP-1 PEQ field."""
     return f"/peq/slots/{slot_idx}/channels/{channel}/{attribute}"
+
+
+def _valid_peq_record(channel_data: dict) -> bool:
+    """Require a complete, finite PEQ record with a supported filter type."""
+    filter_type = channel_data.get("FilterType")
+    return (
+        all(key in channel_data for key in NEUTRAL_FILTER)
+        and all(_is_finite_number(channel_data.get(key)) for key in ("Fc", "gaindB", "Q"))
+        and not isinstance(filter_type, bool)
+        and isinstance(filter_type, int)
+        and filter_type in FILTER_TYPE_MAP.values()
+    )
+
+
+def _is_unused_peq_record(channel_data: dict) -> bool:
+    """Only the exact receiver-default coefficient tuple is considered unused."""
+    return all(channel_data.get(key) == value for key, value in NEUTRAL_FILTER.items())
 
 
 def find_empty_peq_slot(
@@ -38,7 +111,7 @@ def find_empty_peq_slot(
     start_slot: int = BEQ_SLOT_START,
     channel: str | None = None,
 ) -> int | None:
-    """Find a reusable complete PEQ record for the requested channel."""
+    """Find a BEQ-owned or completely neutral PEQ record for one channel."""
     if (
         not isinstance(state, dict)
         or isinstance(start_slot, bool)
@@ -51,28 +124,17 @@ def find_empty_peq_slot(
     slots = peq.get("slots")
     if not isinstance(slots, list):
         return None
-    required = ("Fc", "gaindB", "Q", "FilterType")
 
     for index in range(max(0, start_slot), min(BEQ_SLOT_END + 1, len(slots))):
         slot = _as_dict(slots[index])
         channel_data = _as_dict(_as_dict(slot.get("channels")).get(channel))
-        if not all(key in channel_data for key in required):
+        if not _valid_peq_record(channel_data):
             continue
-
-        freq = channel_data.get("Fc")
-        gain = channel_data.get("gaindB")
-        q_value = channel_data.get("Q")
-        filter_type = channel_data.get("FilterType")
-        if (
-            not _is_finite_number(freq)
-            or not _is_finite_number(gain)
-            or not _is_finite_number(q_value)
-            or isinstance(filter_type, bool)
-            or not isinstance(filter_type, int)
-            or filter_type not in FILTER_TYPE_MAP.values()
-        ):
+        # A bypassed band is not an active PEQ slot and must never be
+        # selected for BEQ, even when it is tagged as a previous BEQ band.
+        if channel_data.get("bypass"):
             continue
-        if gain == 0 or channel_data.get("beq") is True:
+        if channel_data.get("beq") is True or _is_unused_peq_record(channel_data):
             return index
 
     return None
@@ -90,7 +152,6 @@ def build_clear_beq_ops(state: dict[str, Any] | None) -> list[dict[str, Any]] | 
         return None
 
     ops: list[dict[str, Any]] = []
-    required = ("Fc", "gaindB", "Q", "FilterType")
     for index, slot in enumerate(slots[: BEQ_SLOT_END + 1]):
         channels = _as_dict(_as_dict(slot).get("channels"))
         for channel, raw_channel_data in channels.items():
@@ -99,17 +160,7 @@ def build_clear_beq_ops(state: dict[str, Any] | None) -> list[dict[str, Any]] | 
             channel_data = _as_dict(raw_channel_data)
             if channel_data.get("beq") is not True:
                 continue
-            filter_type = channel_data.get("FilterType")
-            if (
-                not all(key in channel_data for key in required)
-                or any(
-                    not _is_finite_number(channel_data.get(key))
-                    for key in ("Fc", "gaindB", "Q")
-                )
-                or isinstance(filter_type, bool)
-                or not isinstance(filter_type, int)
-                or filter_type not in FILTER_TYPE_MAP.values()
-            ):
+            if not _valid_peq_record(channel_data):
                 return None
             ops.extend(
                 [
@@ -138,9 +189,10 @@ def normalize_beq_filters(filters: Any) -> list[dict[str, Any]] | None:
         filter_type = filt.get("type", "PeakingEQ")
         if not isinstance(filter_type, str) or filter_type not in FILTER_TYPE_MAP:
             return None
-        values = {key: filt.get(key, default) for key, default in (
-            ("freq", 100), ("gain", 0), ("q", 1)
-        )}
+        values = {
+            key: filt.get(key, default)
+            for key, default in (("freq", 100), ("gain", 0), ("q", 1))
+        }
         if any(not _is_finite_number(value) for value in values.values()):
             return None
         normalized.append(
@@ -159,12 +211,7 @@ def build_load_beq_ops(
     title: str,
     filters: Any,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Preflight state and build one atomic clear-and-replace BEQ transaction.
-
-    Newly loaded filters are intentionally allocated only on sub1. Cleanup
-    remains broader so stale BEQ tags from historical versions on other
-    channels can be removed without leaving orphaned filters behind.
-    """
+    """Preflight every target channel and build one atomic BEQ transaction."""
     if not isinstance(state, dict) or not isinstance(title, str) or not title.strip():
         return None, "invalid BEQ state or title"
 
@@ -178,20 +225,35 @@ def build_load_beq_ops(
     slots = peq.get("slots")
     if not isinstance(slots, list) or not slots:
         return None, "BEQ requires PEQ slots"
-    if peq.get("location") != "pre":
-        return None, f"BEQ requires PEQ Location to be Pre-Dirac; current placement is {peq.get('location')!r}"
 
-    next_slot = BEQ_SLOT_START
-    filter_ops: list[dict[str, Any]] = []
+    channels, eligibility_error = get_beq_eligibility(state)
+    if channels is None:
+        return None, eligibility_error or "BEQ is unavailable"
+
+    # Plan every channel independently before creating any write operations.
+    # PEQ slot records are shared by index but hold independent channel filters.
+    next_slot = {channel: BEQ_SLOT_START for channel in channels}
+    assignments: list[tuple[dict[str, Any], list[tuple[int, str]]]] = []
     for filt in normalized_filters:
-        last_slot = None
-        for channel in BEQ_CHANNELS:
-            slot_idx = find_empty_peq_slot(state, next_slot, channel)
+        filter_assignments: list[tuple[int, str]] = []
+        for channel in channels:
+            slot_idx = find_empty_peq_slot(state, next_slot[channel], channel)
             if slot_idx is None:
                 return None, (
                     f"not enough free PEQ slots for BEQ {title!r} on "
                     f"{channel} ({len(normalized_filters)} filters)"
                 )
+            filter_assignments.append((slot_idx, channel))
+            next_slot[channel] = slot_idx + 1
+        assignments.append((filt, filter_assignments))
+
+    clear_ops = build_clear_beq_ops(state)
+    if clear_ops is None:
+        return None, "unable to safely clear existing BEQ filters"
+
+    filter_ops: list[dict[str, Any]] = []
+    for filt, filter_assignments in assignments:
+        for slot_idx, channel in filter_assignments:
             filter_ops.extend(
                 [
                     {"op": "replace", "path": get_peq_path(slot_idx, channel, "Fc"), "value": filt["freq"]},
@@ -201,17 +263,9 @@ def build_load_beq_ops(
                     {"op": "add", "path": get_peq_path(slot_idx, channel, "beq"), "value": True},
                 ]
             )
-            last_slot = slot_idx if last_slot is None else max(last_slot, slot_idx)
-        if last_slot is None:
-            return None, "no BEQ channel available"
-        next_slot = last_slot + 1
 
-    clear_ops = build_clear_beq_ops(state)
-    if clear_ops is None:
-        return None, "unable to safely clear existing BEQ filters"
-
-    ops = clear_ops + filter_ops + [
+    operations = clear_ops + filter_ops + [
         {"op": "add", "path": "/peq/beqActive", "value": title.strip()},
         {"op": "replace", "path": "/peq/peqsw", "value": True},
     ]
-    return ops, None
+    return operations, None

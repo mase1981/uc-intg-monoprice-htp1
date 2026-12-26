@@ -27,6 +27,8 @@ from ucapi.media_player import (
     SearchMediaItem, SearchOptions, SearchResults,
 )
 
+from intg_monoprice_htp1.beq import get_beq_eligibility
+
 if TYPE_CHECKING:
     from intg_monoprice_htp1.device import HTP1Device
 
@@ -298,19 +300,13 @@ def _entry_to_item(entry: dict[str, Any]) -> BrowseMediaItem:
     )
 
 
-def _peq_location(device: HTP1Device) -> str | None:
-    """Return the reported PEQ placement, or None when it is unavailable."""
-    state = getattr(device, "_state", None)
-    if not isinstance(state, dict):
-        return None
-    peq = state.get("peq")
-    if not isinstance(peq, dict):
-        return None
-    location = peq.get("location")
-    return location if isinstance(location, str) else None
+def _beq_unavailable_reason(device: HTP1Device) -> str | None:
+    """Return the current receiver-state reason BEQ is unavailable."""
+    _, error = get_beq_eligibility(getattr(device, "_state", None))
+    return error
 
 
-def _browse_unavailable(device: HTP1Device) -> BrowseResults:
+def _browse_unavailable(device: HTP1Device, reason: str) -> BrowseResults:
     """Show an explanatory, non-actionable media item when BEQ is unavailable."""
     items = [
         BrowseMediaItem(
@@ -320,7 +316,7 @@ def _browse_unavailable(device: HTP1Device) -> BrowseResults:
             media_id="beq:unavailable",
             can_play=False,
             can_browse=False,
-            subtitle="BEQ loading requires PEQ Location to be set to Pre-Dirac.",
+            subtitle=reason[:255],
         )
     ]
     # Keep the existing clear action reachable if a BEQ is already active.
@@ -349,10 +345,11 @@ def _browse_unavailable(device: HTP1Device) -> BrowseResults:
 
 
 async def browse(device: HTP1Device, options: BrowseOptions) -> BrowseResults | StatusCodes:
-    # BEQ is applied before Dirac on the LFE path. Never expose the catalogue
-    # when placement is post-Dirac or the receiver state cannot confirm Pre.
-    if _peq_location(device) != "pre":
-        return _browse_unavailable(device)
+    # Catalogue availability follows the same receiver permission, calibration,
+    # Dirac, and placement gates as the BEQ transaction builder.
+    unavailable_reason = _beq_unavailable_reason(device)
+    if unavailable_reason:
+        return _browse_unavailable(device, unavailable_reason)
 
     media_type = options.media_type or "root"
     media_id = options.media_id or ""
@@ -369,9 +366,8 @@ async def browse(device: HTP1Device, options: BrowseOptions) -> BrowseResults | 
 
 
 async def search(device: HTP1Device, options: SearchOptions) -> SearchResults | StatusCodes:
-    # Search must obey the same PEQ-placement gate as browsing. The media
-    # browser may still invoke search directly even when its UI hides it.
-    if _peq_location(device) != "pre":
+    # Search must obey the same receiver-state eligibility gates as browsing.
+    if _beq_unavailable_reason(device):
         return SearchResults(
             media=[],
             pagination=Pagination(page=1, limit=0, count=0),

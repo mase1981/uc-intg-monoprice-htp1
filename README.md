@@ -34,11 +34,14 @@ You need an internet connection from the Remote or Docker host to use the hosted
 
 **Loading and clearing BEQ filters**
 
-- Selecting a BEQ loads it into the HTP-1's PEQ on the LFE channel. BEQ loading requires **PEQ Location** to be set to **Pre-Dirac**. The catalogue is unavailable when PEQ Location is set to Post-Dirac or the integration cannot confirm the Pre-Dirac setting.
+- Selecting a BEQ loads it into the HTP-1's PEQ according to the selected **PEQ Location** and confirmed Dirac state:
+  - **Pre-Dirac:** BEQ filters are loaded onto the LFE (`sub1`) PEQ channel.
+  - **Post-Dirac:** BEQ filters are replicated across all configured and present subwoofer PEQ channels. This placement is available only when Dirac is explicitly **Off** or **Bypassed**.
+- BEQ loading is unavailable when the integration cannot determine the PEQ Location or Dirac state, or when Post-Dirac placement is selected while Dirac is active.
 - Loading another BEQ replaces the previously loaded BEQ filters. Other PEQ bands are left alone.
 - The integration turns PEQ on when it loads a BEQ.
-- Clearing BEQ resets the bands marked as BEQ to neutral settings. It does not clear unrelated PEQ bands or turn PEQ off.
-- A BEQ can contain up to 16 filters. The HTP-1 must have enough available PEQ bands on the LFE channel. If there is not enough room, the new filter is not loaded and the existing BEQ is left in place.
+- Clearing BEQ resets BEQ-tagged bands to neutral settings across all PEQ channels, including bands marked with legacy BEQ tags. It does not clear unrelated PEQ bands or turn PEQ off.
+- A BEQ can contain up to 16 filters. The HTP-1 must have enough available PEQ bands on every target channel. Capacity is checked before filters are applied; if any target channel does not have enough room, the new filter is rejected without partially applying it or replacing the existing BEQ.
 - Catalogue values are prepared for the HTP-1's supported PEQ ranges. The supported ranges are 10–20,000 Hz, -99 to +20 dB, and Q 0.1–10.
 
 ### Remote entity
